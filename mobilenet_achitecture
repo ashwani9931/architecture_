@@ -1,0 +1,682 @@
+"""
+MobileNetV3-Small Jewelry Pose — YOLOv8-pose style + L40S GPU optimised
+========================================================================
+FIXED: Dataset now crops to the face bbox (from the YOLO label) BEFORE
+feeding the model, and renormalises keypoints relative to that crop —
+matching exactly what inference_webcam.py does with detect_face_crop().
+
+Previously the dataset trained on full images (keypoints normalised to
+the full frame, standard YOLO format) while inference fed a tight,
+Haar-cascade-cropped face. That train/inference framing mismatch was
+why predictions clustered near an "average" position regardless of
+actual pose. Fixed by cropping+renormalising here, with the SAME
+pad_ratio convention used in detect_face_crop().
+
+Keypoints (label format: class cx cy w h  x1 y1 v1  x2 y2 v2):
+  0  left   → left landmark  (xL, yL, vL)
+  1  right  → right landmark (xR, yR, vR)
+
+Architecture:
+  MobileNetV3-Small backbone (feature map, 7x7x576)
+    -> 1x1 Conv (576 -> 128) + BatchNorm + SiLU
+    -> Coordinate Attention
+    -> Residual Refinement Block x2
+    -> AdaptiveAvgPool2d((2,2)) -> flatten (512)
+    -> Linear(512->256) + GELU + Dropout(0.2)
+    -> Linear(256->128) + GELU
+    -> Coordinate Head: Linear(128 -> num_kp*2) + Sigmoid
+    -> Visibility Head: Linear(128 -> num_kp) (raw logits)
+
+Optimisations for L40S (46GB):
+  - AMP (fp16) via GradScaler
+  - batch=128, persistent_workers, prefetch_factor=4
+  - non_blocking GPU transfers
+  - torch.compile (PyTorch 2.0+)
+  - OKS coord loss + Focal BCE vis loss
+Run:
+    python3 train_pose_mobilenetv3.py
+    python3 train_pose_mobilenetv3.py export
+"""
+import glob
+import math
+import random
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from torch.cuda.amp import GradScaler, autocast
+from torchvision import transforms, models
+from torchvision.models import MobileNet_V3_Small_Weights
+from PIL import Image
+from pathlib import Path
+from tqdm import tqdm
+# ─────────────────────────────────────────────────────────────
+#  JEWELRY META
+# ─────────────────────────────────────────────────────────────
+KEYPOINT_NAMES = ["left", "right"]
+KP_SIGMAS = torch.tensor([
+    0.079,  # left
+    0.079,  # right
+])
+# ─────────────────────────────────────────────────────────────
+#  CONFIG
+# ─────────────────────────────────────────────────────────────
+class Config:
+    DATA_ROOT      = "/data/dataset/new_label_data"
+    TRAIN_DIR      = "/data/dataset/new_label_data/dataset/train"
+    VAL_DIR        = "/data/dataset/new_label_data/dataset/val"
+    NUM_KEYPOINTS  = 2
+    IMG_SIZE       = 224
+    BATCH_SIZE     = 128       # L40S 46GB — use it
+    EPOCHS         = 40    # bumped up from 8 — watch the training log before trusting this number
+    LR             = 1e-3
+    WEIGHT_DECAY   = 1e-4
+    # Loss weights (YOLOv8-pose defaults)
+    LAMBDA_OKS     = 12.0
+    LAMBDA_VIS     = 1.0
+    VIS_NEG_WEIGHT = 4.0       # penalise false positives 4x harder
+    FOCAL_GAMMA    = 1.5
+    VIS_THRESHOLD  = 0.5       # sigmoid(logit) > 0.5 → visible at inference
+    # ── FACE CROP — must match detect_face_crop() in inference_webcam.py ──
+    PAD_RATIO        = 0.30    # base padding ratio, same as inference
+    PAD_RATIO_JITTER = 0.08    # train-time random jitter: U(PAD_RATIO-J, PAD_RATIO+J)
+    CENTER_JITTER    = 0.05    # train-time random crop-center shift, as fraction of box size
+    # DataLoader
+    NUM_WORKERS        = 8
+    PREFETCH_FACTOR    = 4
+    PERSISTENT_WORKERS = True
+    # GPU optimisations
+    USE_AMP     = True         # mixed precision fp16
+    USE_COMPILE = True         # torch.compile (PyTorch 2.0+)
+    SAVE_PATH   = "model2_1.pth"
+    ONNX_PATH   = "jewelry_pose.onnx"
+    DEVICE      = "cuda" if torch.cuda.is_available() else "cpu"
+cfg = Config()
+
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD  = [0.229, 0.224, 0.225]
+
+
+# ─────────────────────────────────────────────────────────────
+#  FACE-CROP + KEYPOINT REMAP  (mirrors detect_face_crop() at inference)
+# ─────────────────────────────────────────────────────────────
+def crop_to_face_and_remap(image: Image.Image, bbox_cxcywh, keypoints: torch.Tensor,
+                            pad_ratio: float, center_jitter: float = 0.0):
+    """
+    image        : full PIL image
+    bbox_cxcywh  : (cx, cy, w, h) normalised to the FULL image (YOLO label cols 1-4)
+    keypoints    : (K, 2) normalised to the FULL image
+    pad_ratio    : padding ratio applied around the face box (must match inference)
+    center_jitter: optional random shift of the crop center (train-time augmentation only)
+
+    Returns:
+        crop      : cropped PIL image
+        kp_crop   : (K, 2) keypoints renormalised to be relative to the crop
+    """
+    W, H = image.size
+    cx, cy, w, h = bbox_cxcywh
+
+    bx1, by1 = (cx - w / 2) * W, (cy - h / 2) * H
+    bx2, by2 = (cx + w / 2) * W, (cy + h / 2) * H
+    bw, bh   = bx2 - bx1, by2 - by1
+
+    if center_jitter > 0:
+        bx1 += random.uniform(-center_jitter, center_jitter) * bw
+        by1 += random.uniform(-center_jitter, center_jitter) * bh
+        bx2 += random.uniform(-center_jitter, center_jitter) * bw
+        by2 += random.uniform(-center_jitter, center_jitter) * bh
+        bw, bh = bx2 - bx1, by2 - by1
+
+    pad = pad_ratio * max(bw, bh)
+    x1 = max(0.0, bx1 - pad)
+    y1 = max(0.0, by1 - pad)
+    x2 = min(float(W), bx2 + pad)
+    y2 = min(float(H), by2 + pad)
+
+    # guard against degenerate boxes
+    if x2 <= x1 + 1 or y2 <= y1 + 1:
+        x1, y1, x2, y2 = 0.0, 0.0, float(W), float(H)
+
+    crop = image.crop((int(x1), int(y1), int(round(x2)), int(round(y2))))
+    cw, ch = x2 - x1, y2 - y1
+
+    kp_px = keypoints.clone()
+    kp_px[:, 0] *= W
+    kp_px[:, 1] *= H
+
+    kp_crop = kp_px.clone()
+    kp_crop[:, 0] = (kp_px[:, 0] - x1) / cw
+    kp_crop[:, 1] = (kp_px[:, 1] - y1) / ch
+
+    return crop, kp_crop
+
+
+# ─────────────────────────────────────────────────────────────
+#  DATASET
+# ─────────────────────────────────────────────────────────────
+class JewelryPoseDataset(Dataset):
+    """
+    YOLO keypoint label (normalised to the FULL image):
+      class cx cy w h  [kpx kpy vis]*2
+
+    __getitem__ now:
+      1. parses bbox + keypoints (full-image-normalised, as written)
+      2. crops to the face bbox + padding (same convention as inference)
+      3. renormalises keypoints to be relative to that crop
+      4. resizes the crop to img_size x img_size, augments, tensorises
+    """
+    def __init__(self, root, split, num_kp, img_size, augment=False,
+                 pad_ratio=0.30, pad_jitter=0.08, center_jitter=0.05):
+        self.num_kp        = num_kp
+        self.img_size       = img_size
+        self.augment        = augment
+        self.pad_ratio      = pad_ratio
+        self.pad_jitter     = pad_jitter
+        self.center_jitter  = center_jitter
+
+        img_dir = Path(root) / split / "images"
+        lbl_dir = Path(root) / split / "labels"
+        img_paths = sorted(
+            p for ext in ("*.jpg", "*.jpeg", "*.png", "*.bmp")
+            for p in glob.glob(str(img_dir / ext))
+        )
+        self.samples = [
+            (ip, str(lbl_dir / (Path(ip).stem + ".txt")))
+            for ip in img_paths
+            if (lbl_dir / (Path(ip).stem + ".txt")).exists()
+        ]
+
+        self.color_jitter = transforms.ColorJitter(0.3, 0.3, 0.2, 0.05)
+        self.to_tensor     = transforms.ToTensor()
+        self.normalize     = transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD)
+
+    def __len__(self):
+        return len(self.samples)
+
+    def _parse_label(self, lbl_path):
+        with open(lbl_path) as f:
+            line = f.readline().strip()
+
+        bbox = None
+        keypoints  = torch.zeros(self.num_kp, 2)
+        visibility = torch.zeros(self.num_kp)
+
+        if line:
+            vals = list(map(float, line.split()))
+            if len(vals) >= 5:
+                bbox = (vals[1], vals[2], vals[3], vals[4])  # cx, cy, w, h
+            for k in range(self.num_kp):
+                base = 5 + k * 3
+                if base + 2 < len(vals):
+                    keypoints[k, 0] = vals[base]
+                    keypoints[k, 1] = vals[base + 1]
+                    visibility[k]   = 1.0 if vals[base + 2] > 0 else 0.0
+
+        return bbox, keypoints, visibility
+
+    def __getitem__(self, idx):
+        img_path, lbl_path = self.samples[idx]
+        image = Image.open(img_path).convert("RGB")
+        bbox, keypoints, visibility = self._parse_label(lbl_path)
+
+        if bbox is not None:
+            pad_ratio = self.pad_ratio
+            center_jitter = 0.0
+            if self.augment:
+                pad_ratio = random.uniform(
+                    max(0.0, self.pad_ratio - self.pad_jitter),
+                    self.pad_ratio + self.pad_jitter,
+                )
+                center_jitter = self.center_jitter
+
+            crop, keypoints = crop_to_face_and_remap(
+                image, bbox, keypoints,
+                pad_ratio=pad_ratio,
+                center_jitter=center_jitter,
+            )
+        else:
+            # no usable label — fall back to the full frame, vis already all 0
+            crop = image
+
+        crop = crop.resize((self.img_size, self.img_size))
+
+        if self.augment:
+            crop = self.color_jitter(crop)
+
+        image_t = self.normalize(self.to_tensor(crop))
+
+        # clamp in case jitter pushed a keypoint just outside [0,1]
+        keypoints = keypoints.clamp(0.0, 1.0)
+
+        return image_t, keypoints, visibility
+# ─────────────────────────────────────────────────────────────
+#  ARCHITECTURE BUILDING BLOCKS
+# ─────────────────────────────────────────────────────────────
+class CoordinateAttention(nn.Module):
+    """
+    Coordinate Attention (Hou et al., 2021).
+    Factorises channel attention into two 1D pooling branches (H and W),
+    encoding precise positional information — well suited to landmark/
+    keypoint regression where spatial precision matters more than plain
+    channel-wise (e.g. SE-style) attention.
+    """
+    def __init__(self, channels: int, reduction: int = 16):
+        super().__init__()
+        mid = max(8, channels // reduction)
+
+        self.pool_h = nn.AdaptiveAvgPool2d((None, 1))  # → (B,C,H,1)
+        self.pool_w = nn.AdaptiveAvgPool2d((1, None))  # → (B,C,1,W)
+
+        self.conv1 = nn.Conv2d(channels, mid, kernel_size=1, bias=False)
+        self.bn1   = nn.BatchNorm2d(mid)
+        self.act   = nn.SiLU()
+
+        self.conv_h = nn.Conv2d(mid, channels, kernel_size=1)
+        self.conv_w = nn.Conv2d(mid, channels, kernel_size=1)
+
+    def forward(self, x):
+        _, _, H, W = x.shape
+
+        x_h = self.pool_h(x)                       # (B,C,H,1)
+        x_w = self.pool_w(x).permute(0, 1, 3, 2)    # (B,C,W,1)
+
+        y = torch.cat([x_h, x_w], dim=2)            # (B,C,H+W,1)
+        y = self.act(self.bn1(self.conv1(y)))
+
+        x_h, x_w = torch.split(y, [H, W], dim=2)
+        x_w = x_w.permute(0, 1, 3, 2)                # back to (B,mid,1,W)
+
+        a_h = torch.sigmoid(self.conv_h(x_h))        # (B,C,H,1)
+        a_w = torch.sigmoid(self.conv_w(x_w))        # (B,C,1,W)
+
+        return x * a_h * a_w
+
+
+class ResidualRefinementBlock(nn.Module):
+    """
+    Lightweight residual block (depthwise-separable 3x3 + pointwise 1x1)
+    used to refine the attended feature map before pooling, without
+    changing channel count or spatial resolution.
+    """
+    def __init__(self, channels: int):
+        super().__init__()
+        self.depthwise = nn.Conv2d(channels, channels, kernel_size=3,
+                                    padding=1, groups=channels, bias=False)
+        self.bn1 = nn.BatchNorm2d(channels)
+        self.pointwise = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(channels)
+        self.act = nn.SiLU()
+
+    def forward(self, x):
+        identity = x
+        out = self.act(self.bn1(self.depthwise(x)))
+        out = self.bn2(self.pointwise(out))
+        return self.act(out + identity)
+# ─────────────────────────────────────────────────────────────
+#  POSE HEAD  (Coordinate Attention + Residual Refinement)
+# ─────────────────────────────────────────────────────────────
+class JewelryPoseHead(nn.Module):
+    """
+    Feature map (B, 576, 7, 7)
+      -> 1x1 Conv (576->128) + BN + SiLU
+      -> Coordinate Attention
+      -> Residual Refinement Block x2
+      -> AdaptiveAvgPool2d((2,2)) -> flatten (128*2*2 = 512)
+      -> Linear(512->256) + GELU + Dropout(0.2)
+      -> Linear(256->128) + GELU
+      -> Coordinate Head: Linear(128 -> num_kp*2) + Sigmoid  → (B,K,2)
+      -> Visibility Head: Linear(128 -> num_kp)              → (B,K) raw logits
+    """
+    def __init__(self, in_channels: int, num_keypoints: int,
+                 bottleneck_channels: int = 128):
+        super().__init__()
+        self.num_kp = num_keypoints
+
+        self.reduce = nn.Sequential(
+            nn.Conv2d(in_channels, bottleneck_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(bottleneck_channels),
+            nn.SiLU(),
+        )
+
+        self.coord_attn = CoordinateAttention(bottleneck_channels)
+
+        self.refine = nn.Sequential(
+            ResidualRefinementBlock(bottleneck_channels),
+            ResidualRefinementBlock(bottleneck_channels),
+        )
+
+        self.pool = nn.AdaptiveAvgPool2d((2, 2))
+        self.flatten = nn.Flatten()
+
+        flat_features = bottleneck_channels * 2 * 2  # 128*2*2 = 512
+
+        self.fc = nn.Sequential(
+            nn.Linear(flat_features, 256),
+            nn.GELU(),
+            nn.Dropout(0.2),
+            nn.Linear(256, 128),
+            nn.GELU(),
+        )
+
+        self.coord_head = nn.Linear(128, num_keypoints * 2)
+        self.vis_head    = nn.Linear(128, num_keypoints)
+
+        self._init_biases()
+
+    def _init_biases(self):
+        # YOLO-style bias init:
+        #   coords centred at 0.5 → pre-sigmoid bias 0.0
+        #   vis reluctant start (~10% confidence) → bias = log(0.1/0.9)
+        nn.init.zeros_(self.coord_head.bias)
+        nn.init.constant_(self.vis_head.bias, math.log(0.1 / 0.9))
+
+    def forward(self, feat_map):
+        """
+        feat_map : (B, in_channels, 7, 7)  — backbone feature map, pre-avgpool
+        returns:
+          pred_xy    : (B, K, 2)  sigmoid applied → [0,1]
+          vis_logits : (B, K)     raw logits (sigmoid at loss/inference)
+        """
+        x = self.reduce(feat_map)
+        x = self.coord_attn(x)
+        x = self.refine(x)
+        x = self.pool(x)
+        x = self.flatten(x)
+        x = self.fc(x)
+
+        pred_xy    = torch.sigmoid(self.coord_head(x)).view(-1, self.num_kp, 2)
+        vis_logits = self.vis_head(x)
+
+        return pred_xy, vis_logits
+# ─────────────────────────────────────────────────────────────
+#  FULL MODEL
+# ─────────────────────────────────────────────────────────────
+class JewelryPoseNet(nn.Module):
+    """MobileNetV3-Small backbone + Coordinate-Attention pose head."""
+    def __init__(self, num_keypoints=2, pretrained=True):
+        super().__init__()
+        weights  = MobileNet_V3_Small_Weights.DEFAULT if pretrained else None
+        backbone = models.mobilenet_v3_small(weights=weights)
+        self.features = backbone.features   # → (B, 576, 7, 7)
+        self.head = JewelryPoseHead(in_channels=576,
+                                     num_keypoints=num_keypoints,
+                                     bottleneck_channels=128)
+    def forward(self, x):
+        x = self.features(x)   # (B, 576, 7, 7) — feature map, no pooling here
+        return self.head(x)    # (B,K,2), (B,K)
+# ─────────────────────────────────────────────────────────────
+#  LOSS
+# ─────────────────────────────────────────────────────────────
+class JewelryPoseLoss(nn.Module):
+    """
+    OKS coordinate loss + Focal BCE visibility loss (YOLOv8-pose style).
+    """
+    def __init__(self, sigmas, lambda_oks=12.0, lambda_vis=1.0,
+                 neg_weight=4.0, gamma=1.5):
+        super().__init__()
+        self.register_buffer("sigmas", sigmas)
+        self.lambda_oks = lambda_oks
+        self.lambda_vis = lambda_vis
+        self.neg_weight = neg_weight
+        self.gamma      = gamma
+    def oks_loss(self, pred_xy, target_xy, target_vis):
+        d2   = ((pred_xy - target_xy) ** 2).sum(dim=-1)        # (B, K)
+        s2   = (2 * self.sigmas ** 2).to(pred_xy.device)       # (K,)
+        oks  = torch.exp(-d2 / s2)                              # (B, K)
+        mask = target_vis.float()
+        return ((1.0 - oks) * mask).sum() / (mask.sum() + 1e-6)
+    def focal_bce_vis(self, logits, targets):
+        w = torch.where(
+            targets == 1,
+            torch.ones_like(targets),
+            torch.full_like(targets, self.neg_weight),
+        )
+        bce   = F.binary_cross_entropy_with_logits(
+                    logits, targets.float(), weight=w, reduction="none")
+        pt    = torch.where(targets == 1,
+                            torch.sigmoid(logits),
+                            1 - torch.sigmoid(logits))
+        focal = (1 - pt) ** self.gamma
+        return (focal * bce).mean()
+    def forward(self, pred_xy, vis_logits, target_kp, target_vis):
+        oks_l = self.oks_loss(pred_xy, target_kp, target_vis)
+        vis_l = self.focal_bce_vis(vis_logits, target_vis)
+        total = self.lambda_oks * oks_l + self.lambda_vis * vis_l
+        return total, oks_l.item(), vis_l.item()
+# ─────────────────────────────────────────────────────────────
+#  METRICS
+# ─────────────────────────────────────────────────────────────
+@torch.no_grad()
+def compute_metrics(pred_xy, vis_logits, target_kp, target_vis, thr=0.5):
+    pred_vis = (torch.sigmoid(vis_logits) > thr).float()
+    vis_acc  = (pred_vis == target_vis.float()).float().mean().item()
+    mask     = target_vis.float()
+    err      = ((pred_xy - target_kp).abs().mean(dim=-1) * mask)
+    err      = err.sum() / (mask.sum() + 1e-6)
+    return vis_acc, err.item()
+# ─────────────────────────────────────────────────────────────
+#  TRAIN EPOCH  (AMP + non_blocking)
+# ─────────────────────────────────────────────────────────────
+def train_one_epoch(model, loader, criterion, optimizer,
+                    scaler, device, epoch, epochs, use_amp):
+    model.train()
+    total_loss = total_oks = total_vis = 0.0
+    pbar = tqdm(loader,
+                desc=f"  Train [{epoch:>3}/{epochs}]",
+                ncols=110, leave=False, unit="batch")
+    for images, keypoints, visibility in pbar:
+        # non_blocking overlaps CPU→GPU copy with GPU compute
+        images     = images.to(device, non_blocking=True)
+        keypoints  = keypoints.to(device, non_blocking=True)
+        visibility = visibility.to(device, non_blocking=True)
+        optimizer.zero_grad()
+        with autocast(enabled=use_amp):
+            pred_xy, vis_logits = model(images)
+            loss, oks_l, vis_l  = criterion(pred_xy, vis_logits,
+                                            keypoints, visibility)
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
+        scaler.step(optimizer)
+        scaler.update()
+        n           = images.size(0)
+        total_loss += loss.item() * n
+        total_oks  += oks_l * n
+        total_vis  += vis_l * n
+        pbar.set_postfix(
+            loss = f"{loss.item():.4f}",
+            oks  = f"{oks_l:.4f}",
+            vis  = f"{vis_l:.4f}",
+        )
+    N = len(loader.dataset)
+    return total_loss / N, total_oks / N, total_vis / N
+# ─────────────────────────────────────────────────────────────
+#  VAL EPOCH
+# ─────────────────────────────────────────────────────────────
+@torch.no_grad()
+def evaluate(model, loader, criterion, device, epoch, epochs, use_amp):
+    model.eval()
+    total_loss = total_oks = total_vis = 0.0
+    total_acc  = total_err = 0.0
+    pbar = tqdm(loader,
+                desc=f"  Val   [{epoch:>3}/{epochs}]",
+                ncols=110, leave=False, unit="batch")
+    for images, keypoints, visibility in pbar:
+        images     = images.to(device, non_blocking=True)
+        keypoints  = keypoints.to(device, non_blocking=True)
+        visibility = visibility.to(device, non_blocking=True)
+        with autocast(enabled=use_amp):
+            pred_xy, vis_logits = model(images)
+            loss, oks_l, vis_l  = criterion(pred_xy, vis_logits,
+                                            keypoints, visibility)
+        acc, err = compute_metrics(pred_xy, vis_logits,
+                                   keypoints, visibility,
+                                   thr=cfg.VIS_THRESHOLD)
+        n           = images.size(0)
+        total_loss += loss.item() * n
+        total_oks  += oks_l * n
+        total_vis  += vis_l * n
+        total_acc  += acc * n
+        total_err  += err * n
+        pbar.set_postfix(
+            loss = f"{loss.item():.4f}",
+            acc  = f"{acc:.1%}",
+        )
+    N = len(loader.dataset)
+    return (total_loss/N, total_oks/N, total_vis/N,
+            total_acc/N,  total_err/N)
+# ─────────────────────────────────────────────────────────────
+#  MAIN
+# ─────────────────────────────────────────────────────────────
+def main():
+    device = torch.device(cfg.DEVICE)
+    print(f"\n{'='*65}")
+    print(f"  Jewelry Pose  —  MobileNetV3 + Coordinate-Attention head")
+    print(f"{'='*65}")
+    print(f"  Device      : {device}")
+    if device.type == "cuda":
+        print(f"  GPU         : {torch.cuda.get_device_name(0)}")
+        print(f"  VRAM        : {torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB")
+    print(f"  AMP (fp16)  : {cfg.USE_AMP}")
+    print(f"  Compile     : {cfg.USE_COMPILE}")
+    print(f"  Batch size  : {cfg.BATCH_SIZE}")
+    print(f"  Workers     : {cfg.NUM_WORKERS}  (prefetch×{cfg.PREFETCH_FACTOR})")
+    print(f"  Pad ratio   : {cfg.PAD_RATIO}  (±{cfg.PAD_RATIO_JITTER} jitter on train)")
+    print(f"  Keypoints   : {', '.join(KEYPOINT_NAMES)}")
+    print(f"{'='*65}\n")
+    # ── datasets ──────────────────────────────────────────────
+    train_ds = JewelryPoseDataset(cfg.DATA_ROOT, cfg.TRAIN_DIR,
+                                  cfg.NUM_KEYPOINTS, cfg.IMG_SIZE,
+                                  augment=True,
+                                  pad_ratio=cfg.PAD_RATIO,
+                                  pad_jitter=cfg.PAD_RATIO_JITTER,
+                                  center_jitter=cfg.CENTER_JITTER)
+    val_ds   = JewelryPoseDataset(cfg.DATA_ROOT, cfg.VAL_DIR,
+                                  cfg.NUM_KEYPOINTS, cfg.IMG_SIZE,
+                                  augment=False,
+                                  pad_ratio=cfg.PAD_RATIO)
+    print(f"  Train : {len(train_ds)} samples")
+    print(f"  Val   : {len(val_ds)} samples\n")
+    if len(train_ds) == 0:
+        raise RuntimeError(
+            f"No training samples found!\n"
+            f"Expected: {cfg.DATA_ROOT}/{cfg.TRAIN_DIR}/images/*.jpg\n"
+            f"        + {cfg.DATA_ROOT}/{cfg.TRAIN_DIR}/labels/*.txt"
+        )
+    # ── dataloaders ───────────────────────────────────────────
+    loader_kwargs = dict(
+        batch_size         = cfg.BATCH_SIZE,
+        num_workers        = cfg.NUM_WORKERS,
+        pin_memory         = True,
+        persistent_workers = cfg.PERSISTENT_WORKERS,
+        prefetch_factor    = cfg.PREFETCH_FACTOR,
+    )
+    train_loader = DataLoader(train_ds, shuffle=True,
+                              drop_last=True, **loader_kwargs)
+    val_loader   = DataLoader(val_ds,   shuffle=False, **loader_kwargs)
+    # ── model ─────────────────────────────────────────────────
+    model = JewelryPoseNet(num_keypoints=cfg.NUM_KEYPOINTS,
+                           pretrained=True).to(device)
+    if cfg.USE_COMPILE and hasattr(torch, "compile"):
+        print("  Compiling model with torch.compile …")
+        model = torch.compile(model)
+        print("  Done.\n")
+    total = sum(p.numel() for p in model.parameters())
+    print(f"  Parameters  : {total:,}  (~{total/1e6:.2f}M)\n")
+    # ── loss / optimiser / scheduler ──────────────────────────
+    criterion = JewelryPoseLoss(
+        sigmas     = KP_SIGMAS,
+        lambda_oks = cfg.LAMBDA_OKS,
+        lambda_vis = cfg.LAMBDA_VIS,
+        neg_weight = cfg.VIS_NEG_WEIGHT,
+        gamma      = cfg.FOCAL_GAMMA,
+    )
+    optimizer = optim.AdamW(model.parameters(),
+                            lr=cfg.LR, weight_decay=cfg.WEIGHT_DECAY)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer, T_max=cfg.EPOCHS, eta_min=1e-6)
+    scaler    = GradScaler(enabled=cfg.USE_AMP)
+    best_val = float("inf")
+    # ── training loop ─────────────────────────────────────────
+    epoch_bar = tqdm(range(1, cfg.EPOCHS + 1),
+                     desc="Epochs", ncols=110, unit="ep")
+    for epoch in epoch_bar:
+        tr_loss, _, _ = train_one_epoch(
+            model, train_loader, criterion, optimizer,
+            scaler, device, epoch, cfg.EPOCHS, cfg.USE_AMP)
+        val_loss, val_oks, val_vis, val_acc, val_err = evaluate(
+            model, val_loader, criterion,
+            device, epoch, cfg.EPOCHS, cfg.USE_AMP)
+        scheduler.step()
+        lr_now = scheduler.get_last_lr()[0]
+        saved = ""
+        if val_loss < best_val:
+            best_val = val_loss
+            # save original model (not compiled wrapper)
+            raw = model._orig_mod if hasattr(model, "_orig_mod") else model
+            torch.save(raw.state_dict(), cfg.SAVE_PATH)
+            saved = "  ✓ saved"
+        epoch_bar.set_postfix(
+            tr  = f"{tr_loss:.4f}",
+            val = f"{val_loss:.4f}",
+            acc = f"{val_acc:.1%}",
+            lr  = f"{lr_now:.1e}",
+        )
+        tqdm.write(
+            f"  [{epoch:>3}/{cfg.EPOCHS}]"
+            f"  train={tr_loss:.5f}"
+            f"  val={val_loss:.5f}"
+            f"  oks={val_oks:.5f}"
+            f"  vis={val_vis:.5f}"
+            f"  acc={val_acc:.1%}"
+            f"  err={val_err:.5f}"
+            f"  lr={lr_now:.2e}"
+            + saved
+        )
+    print(f"\n  Best val loss : {best_val:.5f}")
+    print(f"  Weights saved : {cfg.SAVE_PATH}\n")
+# ─────────────────────────────────────────────────────────────
+#  ONNX EXPORT
+# ─────────────────────────────────────────────────────────────
+def export_onnx():
+    """
+    Output: (B, K, 3)  →  [x, y, vis] all in [0,1]
+    """
+    class OnnxWrapper(nn.Module):
+        def __init__(self, m):
+            super().__init__()
+            self.m = m
+        def forward(self, x):
+            coords, vis_logits = self.m(x)
+            vis = torch.sigmoid(vis_logits).unsqueeze(-1)
+            return torch.cat([coords, vis], dim=-1)   # (B, K, 3)
+    model = JewelryPoseNet(num_keypoints=cfg.NUM_KEYPOINTS, pretrained=False)
+    model.load_state_dict(torch.load(cfg.SAVE_PATH, map_location="cpu"))
+    model.eval()
+    wrapper = OnnxWrapper(model)
+    dummy   = torch.zeros(1, 3, cfg.IMG_SIZE, cfg.IMG_SIZE)
+    torch.onnx.export(
+        wrapper, dummy, cfg.ONNX_PATH,
+        opset_version=17,
+        input_names=["input"],
+        output_names=["keypoints"],
+        dynamic_axes={"input": {0: "batch"}, "keypoints": {0: "batch"}},
+    )
+    print(f"\n  ONNX saved   : {cfg.ONNX_PATH}")
+    print(f"  Input shape  : [B, 3, {cfg.IMG_SIZE}, {cfg.IMG_SIZE}]")
+    print(f"  Output shape : [B, {cfg.NUM_KEYPOINTS}, 3]  →  [x, y, vis] per keypoint")
+    print(f"  Keypoints    : {', '.join(KEYPOINT_NAMES)}")
+    print(f"\n  JS usage:")
+    print(f"    const kps = result.keypoints.data  // Float32Array[{cfg.NUM_KEYPOINTS*3}]")
+    print(f"    // kps[i*3+0] = x,  kps[i*3+1] = y,  kps[i*3+2] = vis")
+    print(f"    // draw point only if vis > 0.5")
+# ─────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    import sys
+    # enable cuDNN autotuner — finds fastest conv algo for fixed input size
+    torch.backends.cudnn.benchmark = True
+    if len(sys.argv) > 1 and sys.argv[1] == "export":
+        export_onnx()
+    else:
+        main()
